@@ -6869,6 +6869,8 @@ RENDER.pengaturan=function(){
         <div class="switch ${SET.notif?"on":""}" onclick="toggleNotif(this)"></div></div>
       <div class="set"><div class="st"><b>Notifikasi saat aplikasi tertutup</b><span>${esc(pushKetUI())}</span></div>
         <div class="switch ${pushAktif()?"on":""}" onclick="togglePush(this)"></div></div>
+      <div class="set"><div class="st"><b>Tes notifikasi push</b><span>Cek izin, service worker, dan kirim satu tes dari server</span></div>
+        <button class="chip" onclick="ujiPush()">Tes</button></div>
       <div class="set"><div class="st"><b>Cuaca di sampul</b><span>Suhu dan langit mengikuti cuaca terkini (butuh internet)</span></div>
         <div class="switch ${SET.cuaca!==false?"on":""}" onclick="toggleCuaca(this)"></div></div>
       <div class="set"><div class="st"><b>Ingatkan sebelum waktu habis</b><span>Hanya bila salat belum dicatat${SET.notif?"":" • aktifkan pengingat dulu"}</span></div>
@@ -6906,6 +6908,40 @@ function toggleNotif(el){
   SET.notif=!SET.notif; saveSet(); el.classList.toggle("on",SET.notif);
 }
 
+/** Tampilkan notifikasi sistem. Di Android/Chrome konstruktor `new Notification()` ditolak, jadi lewat service worker. */
+async function tampilNotif(judul,opsi){
+  opsi=opsi||{};
+  try{
+    const reg=("serviceWorker" in navigator)?await navigator.serviceWorker.getRegistration():null;
+    if(reg&&reg.showNotification){await reg.showNotification(judul,Object.assign({vibrate:[40,80,40,80]},opsi));return true;}
+  }catch(e){console.warn("showNotification",e);}
+  try{new Notification(judul,opsi);return true;}catch(e){console.warn("Notification",e);}
+  return false;
+}
+async function swVersi(){
+  try{
+    const reg=await navigator.serviceWorker.getRegistration(); const w=reg&&(reg.active||reg.waiting); if(!w)return 0;
+    return await new Promise(res=>{const c=new MessageChannel();const t=setTimeout(()=>res(1),1500);c.port1.onmessage=e=>{clearTimeout(t);res((e.data&&e.data.versi)||1);};w.postMessage({tipe:"versi"},[c.port2]);});
+  }catch(e){return 0;}
+}
+/** Tes lengkap: izin, versi service worker, notifikasi lokal, lalu kirim satu push lewat server (tiba <= 1 menit). */
+async function ujiPush(){
+  if(!pushDidukung()){toast("Peramban ini tidak mendukung notifikasi push");return;}
+  if(Notification.permission!=="granted"){toast("Izin notifikasi belum diberikan di peramban/sistem");return;}
+  const v=await swVersi();
+  if(v<2){toast("Service worker masih versi lama. Unggah sw.js terbaru, lalu tutup aplikasi sepenuhnya dan buka lagi");try{const r=await navigator.serviceWorker.getRegistration();r&&r.update();}catch(e){}return;}
+  const ok=await tampilNotif("Tes lokal",{body:"Bila ini muncul, tampilan notifikasi di perangkat ini normal",tag:"tes-lokal"});
+  if(!ok){toast("Peramban menolak menampilkan notifikasi. Cek pengaturan notifikasi sistem untuk aplikasi/peramban ini");return;}
+  if(!pushAktif()||!SYNC.user||!SYNC.sb){toast("Tes lokal terkirim. Aktifkan notifikasi latar belakang untuk tes server");return;}
+  try{
+    const {sub}=await pushAmbilLangganan(false); if(!sub){toast("Langganan push belum ada, matikan lalu nyalakan lagi sakelarnya");return;}
+    const {data,error}=await SYNC.sb.from("push_subscriptions").select("id").eq("endpoint",sub.endpoint).maybeSingle();
+    if(error||!data)throw error||new Error("langganan belum tersimpan di server");
+    const r=await SYNC.sb.from("push_schedule").insert({sub_id:data.id,fire_at:new Date(Date.now()+2000).toISOString(),tag:"tes-"+Date.now(),title:"Tes dari server",body:"Notifikasi push dari server berhasil sampai"});
+    if(r.error)throw r.error;
+    toast("Tes server dijadwalkan. Tutup aplikasi, notifikasi tiba dalam maks. 1 menit");
+  }catch(e){console.warn(e);toast("Tes server gagal: "+String((e&&e.message)||"error").slice(0,60));}
+}
 /* ======================= NOTIFIKASI PUSH (server) =======================
    Jadwal 7 hari ke depan dihitung di perangkat (memakai mesin jadwal yang sama dgn tampilan aplikasi, jadi selalu
    cocok dgn metode/lokasi pilihan pengguna) lalu dikirim ke Supabase (tabel push_schedule). Server mengirim Web Push
@@ -7154,7 +7190,7 @@ function cekHariBesar(){
   else if(st.isArafah)pesan="Hari ini Hari Arafah: dianjurkan berpuasa Arafah";
   if(pesan){
     LS.set("lasthb",key); toast(pesan); buzz([30,60,30,60,30]);
-    try{if(SET.notif&&"Notification" in window&&Notification.permission==="granted")new Notification("Lima Waktu",{body:pesan,silent:false});}catch(e){}
+    try{if(SET.notif&&"Notification" in window&&Notification.permission==="granted")tampilNotif("Lima Waktu",{body:pesan,silent:false});}catch(e){}
   }
 }
 /* Cek pd tanggal 29 bulan Hijriah yg mendahului bulan penting (lihat BULAN_ISBAT_BERIKUTNYA di atas). */
@@ -7166,12 +7202,13 @@ function cekSidangIsbat(){
   LS.set("lastib",key);
   const pesan=`Malam ini (29 ${HIJRI_BULAN[st.h.m-1]}) kemungkinan sidang isbat Kemenag menentukan awal ${HIJRI_BULAN[target-1]}. Cek pengumuman resminya, lalu sesuaikan Koreksi Hijriah di halaman Ramadhan & hari besar bila berbeda.`;
   toast(pesan); buzz([20,40,20]);
-  try{if(SET.notif&&"Notification" in window&&Notification.permission==="granted")new Notification("Lima Waktu",{body:pesan,silent:false});}catch(e){}
+  try{if(SET.notif&&"Notification" in window&&Notification.permission==="granted")tampilNotif("Lima Waktu",{body:pesan,silent:false});}catch(e){}
 }
 function ujiPengingat(){
   if(!SET.notif){toast("Aktifkan pengingat waktu salat dulu");return;}
   buzz([30,60,30]); toast("Ini contoh pengingat. Bila notifikasi sistem tidak muncul, cek izin notifikasi peramban.");
-  try{if("Notification" in window&&Notification.permission==="granted")new Notification("Lima Waktu",{body:"Contoh pengingat berhasil",silent:false});}catch(e){}
+  if(!("Notification" in window)||Notification.permission!=="granted"){toast("Izin notifikasi belum diberikan");return;}
+  tampilNotif("Lima Waktu",{body:"Contoh pengingat berhasil",silent:false,tag:"tes-pengingat"}).then(ok=>{if(!ok)toast("Peramban menolak menampilkan notifikasi. Cek pengaturan notifikasi sistem");});
 }
 function cekPengingat(){
   try{pushSinkronBila();}catch(e){}
@@ -7188,7 +7225,7 @@ function cekPengingat(){
       /* Imsak BUKAN batas syar'i akhir sahur (lihat dalil di faseRamadhanHariIni), teks ini sengaja
          tidak menyebut "sahur berakhir" agar tidak keliru dipahami sebagai batas haram makan-minum. */
       toast("Waktu imsak, batas ihtiyat, sahur sesungguhnya masih boleh sampai masuk waktu Subuh");
-      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu Imsak",{body:"Ini batas kehati-hatian, bukan batas syar'i. Sahur tetap sah hingga adzan Subuh.",silent:false,tag:"w-"+kunciTgl(new Date())+"-imsak"});}catch(e){}
+      try{if("Notification" in window&&Notification.permission==="granted")tampilNotif("Waktu Imsak",{body:"Ini batas kehati-hatian, bukan batas syar'i. Sahur tetap sah hingga adzan Subuh.",silent:false,tag:"w-"+kunciTgl(new Date())+"-imsak"});}catch(e){}
     }
   }
   for(const p of PRAYERS){
@@ -7197,7 +7234,7 @@ function cekPengingat(){
       lastNotif=key; LS.set("lastnotif",key); buzz([40,80,40,80]);
       const buka=(st.dalamRamadhan&&p.k==="maghrib")?", saatnya berbuka puasa":"";
       toast(`Waktu ${p.nama} telah masuk${buka}`);
-      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu "+p.nama,{body:`Telah masuk waktu ${p.nama} di ${lokasi().nama}${buka}`,silent:false,tag:"w-"+kunciTgl(new Date())+"-"+p.k});}catch(e){}
+      try{if("Notification" in window&&Notification.permission==="granted")tampilNotif("Waktu "+p.nama,{body:`Telah masuk waktu ${p.nama} di ${lokasi().nama}${buka}`,silent:false,tag:"w-"+kunciTgl(new Date())+"-"+p.k});}catch(e){}
     }else if(h>=j[p.k]+2/60&&h<=j[p.k]+.75&&!document.hidden&&lastNotif!==key&&LS.get("lastcatch","")!==key){
       /* Aplikasi baru dibuka/diaktifkan lagi setelah waktu masuk (peramban membatasi pewaktu di latar): beri tahu, tanpa notifikasi sistem. */
       LS.set("lastcatch",key); const mnt=Math.round((h-j[p.k])*60);
@@ -7216,7 +7253,7 @@ function cekPengingat(){
       const akhir=p.k==="subuh"?"berakhir saat terbit matahari":`berakhir pukul ${jamStr(w.selesai%24)}`;
       const ps=`Waktu ${p.nama} tinggal ${Math.max(1,Math.round(sisa))} menit lagi (${akhir}) dan belum dicatat`;
       toast(ps);
-      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu "+p.nama+" hampir habis",{body:ps,silent:false});}catch(e){}
+      try{if("Notification" in window&&Notification.permission==="granted")tampilNotif("Waktu "+p.nama+" hampir habis",{body:ps,silent:false});}catch(e){}
     }
   }
 }
@@ -7266,7 +7303,7 @@ function daftarSW(){
   if(!("serviceWorker" in navigator))return;
   if(location.protocol!=="http:"&&location.protocol!=="https:")return; // file:// tidak didukung
   window.addEventListener("load",()=>{
-    navigator.serviceWorker.register("sw.js").catch(()=>{});
+    navigator.serviceWorker.register("sw.js").then(r=>{try{r.update();}catch(e){}}).catch(()=>{});
   });
 }
 

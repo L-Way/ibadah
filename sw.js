@@ -83,3 +83,9 @@ self.addEventListener("notificationclick", (e) => {
     return self.clients.openWindow("./index.html");
   })());
 });
+
+/* Versi berkas ini, dibaca aplikasi untuk memastikan sw.js terbaru sudah aktif. */
+const SW_VERSI = 2;
+self.addEventListener("message", (e) => {
+  if (e.data && e.data.tipe === "versi" && e.ports && e.ports[0]) e.ports[0].postMessage({ versi: SW_VERSI });
+});
