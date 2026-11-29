@@ -57,3 +57,29 @@ self.addEventListener("fetch", (e) => {
     }
   })());
 });
+
+/* ============ Notifikasi push (waktu salat, dikirim dari server) ============
+   Dikirim oleh Edge Function "push-dispatch" tepat saat waktu masuk, walau aplikasi tertutup.
+   "tag" yang sama dengan notifikasi di dalam aplikasi membuat keduanya saling menggantikan (tidak ganda). */
+self.addEventListener("push", (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch (err) { d = { body: e.data ? e.data.text() : "" }; }
+  const title = d.title || "Lima Waktu";
+  e.waitUntil(self.registration.showNotification(title, {
+    body: d.body || "",
+    tag: d.tag || "lima-waktu",
+    renotify: false,
+    vibrate: [40, 80, 40, 80],
+    timestamp: d.ts || Date.now(),
+    data: { url: "./index.html" }
+  }));
+});
+
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil((async () => {
+    const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const c of list) { if ("focus" in c) return c.focus(); }
+    return self.clients.openWindow("./index.html");
+  })());
+});

@@ -6867,6 +6867,8 @@ RENDER.pengaturan=function(){
         <div class="stepper"><button onclick="SET.targetTilawah=clamp(SET.targetTilawah-1,1,60);saveSet();RENDER.pengaturan()">−</button><span class="v">${SET.targetTilawah}</span><button onclick="SET.targetTilawah=clamp(SET.targetTilawah+1,1,60);saveSet();RENDER.pengaturan()">+</button></div></div>
       <div class="set"><div class="st"><b>Pengingat waktu salat</b><span>Muncul saat aplikasi terbuka, atau saat dibuka kembali</span></div>
         <div class="switch ${SET.notif?"on":""}" onclick="toggleNotif(this)"></div></div>
+      <div class="set"><div class="st"><b>Notifikasi saat aplikasi tertutup</b><span>${esc(pushKetUI())}</span></div>
+        <div class="switch ${pushAktif()?"on":""}" onclick="togglePush(this)"></div></div>
       <div class="set"><div class="st"><b>Cuaca di sampul</b><span>Suhu dan langit mengikuti cuaca terkini (butuh internet)</span></div>
         <div class="switch ${SET.cuaca!==false?"on":""}" onclick="toggleCuaca(this)"></div></div>
       <div class="set"><div class="st"><b>Ingatkan sebelum waktu habis</b><span>Hanya bila salat belum dicatat${SET.notif?"":" • aktifkan pengingat dulu"}</span></div>
@@ -6902,6 +6904,114 @@ function toggleNotif(el){
     return;
   }
   SET.notif=!SET.notif; saveSet(); el.classList.toggle("on",SET.notif);
+}
+
+/* ======================= NOTIFIKASI PUSH (server) =======================
+   Jadwal 7 hari ke depan dihitung di perangkat (memakai mesin jadwal yang sama dgn tampilan aplikasi, jadi selalu
+   cocok dgn metode/lokasi pilihan pengguna) lalu dikirim ke Supabase (tabel push_schedule). Server mengirim Web Push
+   tepat saat waktu masuk, walau aplikasi ditutup. Wajib masuk akun (sinkronisasi) agar data terikat ke akun. */
+const PUSH_VAPID="BJzbX8uLrVv4kLSHrZJlxfto9wnZfL2jUBqYZ8H6Xz75ZDbaUuCVKgYoz-wKtp8R4I3O0P7H9cS9PBmExIlSSt8";
+const PUSH_HARI=7;
+let PUSH_BUSY=false, PUSH_T=null;
+const pushAktif=()=>!!LS.get("push:on",false);
+function pushDidukung(){return "serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window;}
+function pushKetUI(){
+  if(!pushDidukung())return iosPerangkat()&&!appTerpasang?"Di iPhone/iPad: pasang aplikasi ke Layar Utama dulu":"Peramban ini belum mendukung notifikasi push";
+  if(pushAktif())return LS.get("push:err","")?("Aktif, tapi belum tersinkron: "+LS.get("push:err","")):"Aktif: pengingat tepat waktu walau aplikasi ditutup";
+  return SYNC.user?"Pengingat tetap muncul walau aplikasi ditutup":"Perlu masuk akun dulu (bagian Sinkronisasi)";
+}
+function pushKunci(b64){const p="=".repeat((4-b64.length%4)%4),r=(b64+p).replace(/-/g,"+").replace(/_/g,"/"),raw=atob(r),o=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)o[i]=raw.charCodeAt(i);return o;}
+async function pushAmbilLangganan(buat){
+  const reg=await navigator.serviceWorker.ready;
+  let sub=await reg.pushManager.getSubscription();
+  if(!sub&&buat)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:pushKunci(PUSH_VAPID)});
+  return {reg,sub};
+}
+async function pushSimpanLangganan(sub){
+  const j=sub.toJSON(), k=j.keys||{};
+  return SYNC.sb.from("push_subscriptions").upsert({endpoint:j.endpoint,p256dh:k.p256dh,auth:k.auth,device:String(SYNC.dev||"").slice(0,64)},{onConflict:"endpoint"});
+}
+async function togglePush(el){
+  if(PUSH_BUSY)return;
+  if(pushAktif()){
+    PUSH_BUSY=true;
+    try{
+      const {sub}=await pushAmbilLangganan(false);
+      if(sub){ if(SYNC.sb&&SYNC.user){try{await SYNC.sb.from("push_subscriptions").delete().eq("endpoint",sub.endpoint);}catch(e){}} try{await sub.unsubscribe();}catch(e){} }
+    }catch(e){}
+    LS.set("push:on",false); LS.del("push:err"); LS.del("push:sig"); PUSH_BUSY=false;
+    toast("Notifikasi latar belakang dimatikan"); RENDER.pengaturan(); return;
+  }
+  if(!pushDidukung()){
+    toast(iosPerangkat()&&!appTerpasang?"Pasang aplikasi ke Layar Utama dulu (Bagikan → Tambah ke Layar Utama)":"Peramban ini belum mendukung notifikasi push");return;
+  }
+  if(!SYNC.user||!SYNC.sb){toast("Masuk ke akun dulu di bagian Sinkronisasi");return;}
+  PUSH_BUSY=true;
+  try{
+    const izin=Notification.permission==="granted"?"granted":await Notification.requestPermission();
+    if(izin!=="granted"){toast("Izin notifikasi ditolak");PUSH_BUSY=false;return;}
+    let {sub}=await pushAmbilLangganan(true);
+    let r=await pushSimpanLangganan(sub);
+    if(r.error){ // endpoint lama milik akun lain di perangkat ini: buat langganan baru
+      try{await sub.unsubscribe();}catch(e){}
+      ({sub}=await pushAmbilLangganan(true)); r=await pushSimpanLangganan(sub);
+    }
+    if(r.error)throw r.error;
+    LS.set("push:on",true); SET.notif=true; saveSet(); LS.del("push:sig");
+    PUSH_BUSY=false; await pushSinkron(true);
+    toast("Notifikasi latar belakang aktif");
+  }catch(e){
+    console.warn("push",e); PUSH_BUSY=false; toast("Gagal mengaktifkan notifikasi push");
+  }
+  RENDER.pengaturan();
+}
+/** Daftar notifikasi 7 hari ke depan: tiap waktu fardu (+ Imsak di bulan Ramadhan). */
+function pushBangunJadwal(){
+  const out=[], now=Date.now(), L=lokasi(), mulai=new Date(); mulai.setHours(0,0,0,0);
+  for(let i=0;i<PUSH_HARI;i++){
+    const d=new Date(mulai); d.setDate(d.getDate()+i);
+    const j=jadwalHariIni(d), st=statusHijriTanggal(d), kt=kunciTgl(d);
+    const tambah=(k,judul,isi,h)=>{
+      if(typeof h!=="number"||!isFinite(h))return;
+      const t=new Date(d); t.setSeconds(Math.round(h*3600));
+      if(t.getTime()<now-60000)return;
+      out.push({fire_at:t.toISOString(),tag:"w-"+kt+"-"+k,title:judul,body:isi});
+    };
+    if(st.dalamRamadhan)tambah("imsak","Waktu Imsak","Ini batas kehati-hatian, bukan batas syar'i. Sahur tetap sah hingga adzan Subuh.",j.imsak);
+    for(const p of PRAYERS){
+      const buka=(st.dalamRamadhan&&p.k==="maghrib")?", saatnya berbuka puasa":"";
+      tambah(p.k,"Waktu "+p.nama,`Telah masuk waktu ${p.nama} di ${L.nama}${buka}`,j[p.k]);
+    }
+  }
+  return out;
+}
+async function pushSinkron(paksa){
+  if(PUSH_BUSY&&!paksa)return;
+  if(!pushAktif()||!pushDidukung()||!SYNC.sb||!SYNC.user||Notification.permission!=="granted")return;
+  PUSH_BUSY=true;
+  try{
+    let {sub}=await pushAmbilLangganan(true);   // langganan hilang/kedaluwarsa: buat lagi
+    let r=await pushSimpanLangganan(sub);
+    if(r.error)throw r.error;
+    const items=pushBangunJadwal();
+    const {error}=await SYNC.sb.rpc("push_ganti_jadwal",{p_endpoint:sub.endpoint,p_items:items});
+    if(error)throw error;
+    LS.set("push:sig",pushTandaJadwal()); LS.set("push:last",Date.now()); LS.del("push:err");
+  }catch(e){
+    console.warn("push-sinkron",e); LS.set("push:err",String((e&&e.message)||"gagal").slice(0,60));
+  }
+  PUSH_BUSY=false;
+}
+function pushTandaJadwal(){
+  const L=lokasi();
+  return [today(),SET.method,SET.asrFactor,SET.ihtiyati,SET.dhuhaMin,SET.koreksiHijri,L.lat,L.lng,L.nama,RESMI&&RESMI.kab,RESMI&&RESMI.prov,Object.keys((RESMI&&RESMI.hari)||{}).length].join("|");
+}
+/** Dipanggil berkala: kirim ulang jadwal bila lokasi/metode berubah, hari berganti, atau sudah > 6 jam. */
+function pushSinkronBila(){
+  if(!pushAktif()||!SYNC.user||PUSH_BUSY)return;
+  const lama=Date.now()-(+LS.get("push:last",0)||0);
+  if(LS.get("push:sig","")===pushTandaJadwal()&&lama<6*3600e3)return;
+  clearTimeout(PUSH_T); PUSH_T=setTimeout(()=>pushSinkron(false),1500);
 }
 
 /* ---------- Rentetan & rekap pekan ---------- */
@@ -7064,6 +7174,7 @@ function ujiPengingat(){
   try{if("Notification" in window&&Notification.permission==="granted")new Notification("Lima Waktu",{body:"Contoh pengingat berhasil",silent:false});}catch(e){}
 }
 function cekPengingat(){
+  try{pushSinkronBila();}catch(e){}
   if(today()!==hariTerakhir){hariTerakhir=today();tglPilih=today();if(RENDER[CUR])RENDER[CUR]();}
   cekHariBesar();
   cekSidangIsbat();
@@ -7077,7 +7188,7 @@ function cekPengingat(){
       /* Imsak BUKAN batas syar'i akhir sahur (lihat dalil di faseRamadhanHariIni), teks ini sengaja
          tidak menyebut "sahur berakhir" agar tidak keliru dipahami sebagai batas haram makan-minum. */
       toast("Waktu imsak, batas ihtiyat, sahur sesungguhnya masih boleh sampai masuk waktu Subuh");
-      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu Imsak",{body:"Ini batas kehati-hatian, bukan batas syar'i. Sahur tetap sah hingga adzan Subuh.",silent:false});}catch(e){}
+      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu Imsak",{body:"Ini batas kehati-hatian, bukan batas syar'i. Sahur tetap sah hingga adzan Subuh.",silent:false,tag:"w-"+kunciTgl(new Date())+"-imsak"});}catch(e){}
     }
   }
   for(const p of PRAYERS){
@@ -7086,7 +7197,7 @@ function cekPengingat(){
       lastNotif=key; LS.set("lastnotif",key); buzz([40,80,40,80]);
       const buka=(st.dalamRamadhan&&p.k==="maghrib")?", saatnya berbuka puasa":"";
       toast(`Waktu ${p.nama} telah masuk${buka}`);
-      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu "+p.nama,{body:`Telah masuk waktu ${p.nama} di ${lokasi().nama}${buka}`,silent:false});}catch(e){}
+      try{if("Notification" in window&&Notification.permission==="granted")new Notification("Waktu "+p.nama,{body:`Telah masuk waktu ${p.nama} di ${lokasi().nama}${buka}`,silent:false,tag:"w-"+kunciTgl(new Date())+"-"+p.k});}catch(e){}
     }else if(h>=j[p.k]+2/60&&h<=j[p.k]+.75&&!document.hidden&&lastNotif!==key&&LS.get("lastcatch","")!==key){
       /* Aplikasi baru dibuka/diaktifkan lagi setelah waktu masuk (peramban membatasi pewaktu di latar): beri tahu, tanpa notifikasi sistem. */
       LS.set("lastcatch",key); const mnt=Math.round((h-j[p.k])*60);
@@ -8170,6 +8281,8 @@ async function syncKeluarProses(hapus,paksa){
     }
   }
   closeSheet(); clearTimeout(SYNC.t); SYNC.keluar=true;
+  try{ if(pushAktif()&&SYNC.sb&&SYNC.user){const {sub}=await pushAmbilLangganan(false); if(sub){await SYNC.sb.from("push_subscriptions").delete().eq("endpoint",sub.endpoint); await sub.unsubscribe();}} }catch(e){}
+  LS.set("push:on",false); LS.del("push:sig"); LS.del("push:err");
   try{if(SYNC.sb)await SYNC.sb.auth.signOut({scope:"local"});}catch(e){}
   if(!hapus)LS.set("sync:owner",uid);                  // data yang tersimpan di perangkat ini milik akun tadi
   SYNC.B={rec:{},hlc:0}; syncSimpanBasis(); LS.del("sync:cur"); LS.del("sync:uid"); LS.del("sync:awal"); LS.del("sync:on"); LS.del("sync:last"); SYNC.last=0;
